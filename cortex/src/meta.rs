@@ -4,7 +4,7 @@
 ///   1. `analyze_rejection_rates`   — gate firing patterns (Phase 5b)
 ///   2. `analyze_fidelity_trends`   — protocol step adherence over time (Phase 5c)
 ///   3. `analyze_gap_evolution`     — persistent unresolved query gaps (Phase 5c)
-///   4. `analyze_threshold_impact`  — per-type approval rates vs thresholds (Phase 5c)
+///   4. `ThresholdAlert::recent`    — per-type approval rates vs thresholds (Phase 5c)
 ///
 /// All findings are staged as `meta_*` proposals — never auto-applied,
 /// never source-modifying. Apply via `cortex meta apply <id>`.
@@ -36,7 +36,16 @@ pub struct MetaReport {
     pub low_fidelity_sessions:  usize,
     pub most_missed_step:       Option<String>,
     pub persistent_gaps:        usize,
-    pub threshold_alerts:       Vec<String>,
+    pub threshold_alerts:       Vec<ThresholdAlert>,
+}
+
+/// One proposal type whose recent approval rate is low. Serialized as its
+/// message, the shape reports had when alerts were plain strings.
+#[derive(Debug)]
+pub struct ThresholdAlert {
+    pub proposal_type: String,
+    pub approved:      i64,
+    pub total:         i64,
 }
 
 // ── Signal: atomic insight from one analyzer ─────────────────────────────────
@@ -185,47 +194,103 @@ fn analyze_gap_evolution(store: &Store) -> Result<usize> {
 /// how the pipeline behaves *now*, so the signal must come from recent runs.
 const THRESHOLD_WINDOW_DAYS: i64 = 30;
 
-/// Compute per-type approval rates and return alerts for types with consistently
-/// low approval (< 20% with >= 5 samples) within the recent window.
-///
-/// The window matters. Scoring all history lets one bad run poison the metric
-/// permanently: a pre-fix burst produced 1,304 auto-rejected drift proposals in
-/// a single minute, after which this analyzer reported "drift_flag: 0/1304
-/// approved (0%)" on every subsequent run — advice derived entirely from a
-/// defect that had already been fixed, which it then proposed acting on.
-fn analyze_threshold_impact(store: &Store) -> Result<Vec<String>> {
-    let cutoff = chrono::Utc::now().timestamp() - THRESHOLD_WINDOW_DAYS * 86_400;
-    let mut stmt = store.conn().prepare(
-        "SELECT proposal_type,
-                COUNT(*) as total,
-                SUM(CASE WHEN status='approved' THEN 1 ELSE 0 END) as approved_count
-         FROM proposals
-         WHERE created_at >= ?1
-         GROUP BY proposal_type
-         HAVING total >= 5"
-    )?;
+impl ThresholdAlert {
+    /// Compute per-type approval rates and return alerts for types with consistently
+    /// low approval (< 20% with >= 5 samples) within the recent window.
+    ///
+    /// The window matters. Scoring all history lets one bad run poison the metric
+    /// permanently: a pre-fix burst produced 1,304 auto-rejected drift proposals in
+    /// a single minute, after which this analyzer reported "drift_flag: 0/1304
+    /// approved (0%)" on every subsequent run — advice derived entirely from a
+    /// defect that had already been fixed, which it then proposed acting on.
+    fn recent(store: &Store) -> Result<Vec<Self>> {
+        let cutoff = chrono::Utc::now().timestamp() - THRESHOLD_WINDOW_DAYS * 86_400;
+        // Its own unreviewed warnings are left out: counting them made each warning
+        // raise the next (meta_threshold 0/5 on 10-14, 0/36 by 11-05).
+        let mut stmt = store.conn().prepare(
+            "SELECT proposal_type,
+                    COUNT(*) as total,
+                    SUM(CASE WHEN status='approved' THEN 1 ELSE 0 END) as approved_count
+             FROM proposals
+             WHERE created_at >= ?1 AND proposal_type != 'meta_threshold'
+             GROUP BY proposal_type
+             HAVING total >= 5"
+        )?;
 
-    let rows = stmt.query_map([cutoff], |r| {
-        Ok((
-            r.get::<_, String>(0)?,
-            r.get::<_, i64>(1)?,
-            r.get::<_, i64>(2)?,
-        ))
-    })?;
+        let rows = stmt.query_map([cutoff], |r| {
+            Ok(Self {
+                proposal_type: r.get(0)?,
+                total: r.get(1)?,
+                approved: r.get(2)?,
+            })
+        })?;
 
-    let mut alerts = Vec::new();
-    for row in rows {
-        let (ptype, total, approved) = row?;
-        let rate = approved as f32 / total as f32;
-        if rate < 0.2 {
-            alerts.push(format!(
-                "Type '{}': {}/{} approved ({:.0}%) in the last {} days — consider adjusting gate thresholds",
-                ptype, approved, total, rate * 100.0, THRESHOLD_WINDOW_DAYS
-            ));
+        let mut alerts = Vec::new();
+        for row in rows {
+            let alert = row?;
+            if alert.rate() < 0.2 {
+                alerts.push(alert);
+            }
         }
+
+        Ok(alerts)
     }
 
-    Ok(alerts)
+    #[expect(clippy::cast_precision_loss, reason = "proposal counts stay far below 2^24")]
+    fn rate(&self) -> f32 {
+        self.approved as f32 / self.total as f32
+    }
+
+    /// Stage the warning, or update the open one for the same type in place, so
+    /// the queue holds at most one open warning per proposal type. True when a
+    /// new row was added.
+    fn stage(&self, store: &Store) -> Result<bool> {
+        let text = format!("Meta: {self}");
+        let evidence = json!({
+            "source": "meta_analysis",
+            "alert_type": self.proposal_type,
+            "approved": self.approved,
+            "total": self.total,
+        })
+        .to_string();
+        // Rows from before `alert_type` existed are matched by their text.
+        let updated = store.conn().execute(
+            "UPDATE proposals SET proposed_text = ?2, evidence = ?3
+             WHERE id = (SELECT id FROM proposals
+                         WHERE proposal_type = 'meta_threshold' AND status IN ('pending', 'trial')
+                           AND ((json_valid(evidence) AND json_extract(evidence, '$.alert_type') = ?1)
+                                OR proposed_text LIKE 'Meta: Type ''' || ?1 || ''':%')
+                         ORDER BY id DESC LIMIT 1)",
+            rusqlite::params![self.proposal_type, text, evidence],
+        )?;
+        if updated > 0 {
+            return Ok(false);
+        }
+        let hash = simple_hash(format!("meta:threshold_alert:{text}").as_bytes());
+        let added = store.conn().execute(
+            "INSERT OR IGNORE INTO proposals
+             (proposal_type, content_hash, target_file, proposed_text, evidence, status, gate_signals)
+             VALUES ('meta_threshold', ?1, '.cortex/prefs.toml', ?2, ?3, 'pending', '{\"gate\":\"meta_analysis\"}')",
+            rusqlite::params![hash, text, evidence],
+        )?;
+        Ok(added > 0)
+    }
+}
+
+impl std::fmt::Display for ThresholdAlert {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "Type '{}': {}/{} approved ({:.0}%) in the last {} days — consider adjusting gate thresholds",
+            self.proposal_type, self.approved, self.total, self.rate() * 100.0, THRESHOLD_WINDOW_DAYS
+        )
+    }
+}
+
+impl Serialize for ThresholdAlert {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
 }
 
 // ── Main API ──────────────────────────────────────────────────────────────────
@@ -257,7 +322,7 @@ pub fn build_meta_report(store: &Store, rejected_log: &Path) -> Result<MetaRepor
     let (gate_rejection_rate, top_rejected_gates) = analyze_rejection_rates(store, rejected_log)?;
     let (avg_fidelity, low_fidelity, most_missed) = analyze_fidelity_trends(store)?;
     let persistent_gaps = analyze_gap_evolution(store)?;
-    let threshold_alerts = analyze_threshold_impact(store)?;
+    let threshold_alerts = ThresholdAlert::recent(store)?;
 
     Ok(MetaReport {
         generated_at: Utc::now().to_rfc3339(),
@@ -353,17 +418,6 @@ pub fn stage_meta_proposals(store: &Store, report: &MetaReport) -> Result<usize>
         });
     }
 
-    // Signal 5: Per-type threshold alerts.
-    for alert in &report.threshold_alerts {
-        signals.push(MetaSignal {
-            hash: simple_hash(format!("meta:threshold_alert:{alert}").as_bytes()),
-            proposal_type: "meta_threshold",
-            target: ".cortex/prefs.toml",
-            text: format!("Meta: {alert}"),
-            evidence: json!({"source": "meta_analysis"}),
-        });
-    }
-
     // Stage all signals as proposals (skip duplicates via INSERT OR IGNORE).
     let mut staged = 0usize;
     for sig in signals {
@@ -380,6 +434,13 @@ pub fn stage_meta_proposals(store: &Store, report: &MetaReport) -> Result<usize>
             ],
         );
         if result.map(|n| n > 0).unwrap_or(false) {
+            staged += 1;
+        }
+    }
+
+    // Signal 5: per-type threshold alerts, one open warning per type.
+    for alert in &report.threshold_alerts {
+        if alert.stage(store)? {
             staged += 1;
         }
     }
@@ -625,7 +686,7 @@ mod threshold_window_tests {
         add(&s, "drift_flag", "rejected", 90, 50); // the old pre-fix burst
         add(&s, "drift_flag", "approved", 1, 8); // healthy recent behaviour
 
-        let alerts = analyze_threshold_impact(&s).unwrap();
+        let alerts = ThresholdAlert::recent(&s).unwrap();
         assert!(
             alerts.is_empty(),
             "stale rejections still dragging the rate down: {alerts:?}"
@@ -638,9 +699,9 @@ mod threshold_window_tests {
         let s = store("recent");
         add(&s, "drift_flag", "rejected", 2, 20);
 
-        let alerts = analyze_threshold_impact(&s).unwrap();
+        let alerts = ThresholdAlert::recent(&s).unwrap();
         assert_eq!(alerts.len(), 1, "expected one alert, got {alerts:?}");
-        assert!(alerts[0].contains("drift_flag"), "{}", alerts[0]);
+        assert_eq!(alerts[0].proposal_type, "drift_flag", "{}", alerts[0]);
     }
 
     /// Below the sample floor, say nothing rather than guess from noise.
@@ -648,6 +709,41 @@ mod threshold_window_tests {
     fn too_few_recent_samples_produces_no_alert() {
         let s = store("few");
         add(&s, "drift_flag", "rejected", 2, 3);
-        assert!(analyze_threshold_impact(&s).unwrap().is_empty());
+        assert!(ThresholdAlert::recent(&s).unwrap().is_empty());
+    }
+
+    /// Its own unreviewed warnings are not evidence about the gates: counting
+    /// them made every warning raise the next one (0/5 on 10-14, 0/36 by 11-05).
+    #[test]
+    fn the_analyzer_does_not_count_its_own_warnings() {
+        let s = store("selfcount");
+        add(&s, "meta_threshold", "pending", 1, 10);
+        let alerts = ThresholdAlert::recent(&s).unwrap();
+        assert!(alerts.is_empty(), "meta_threshold counted itself: {alerts:?}");
+    }
+
+    /// A warning whose counts moved updates the open one instead of adding a row.
+    #[test]
+    fn one_open_threshold_warning_per_type_updated_in_place() {
+        let s = store("inplace");
+        let log = std::env::temp_dir().join("cortex-meta-inplace.jsonl");
+        add(&s, "anti_pattern", "pending", 1, 5);
+        stage_meta_proposals(&s, &build_meta_report(&s, &log).unwrap()).unwrap();
+        add(&s, "anti_pattern", "pending", 2, 3);
+        stage_meta_proposals(&s, &build_meta_report(&s, &log).unwrap()).unwrap();
+
+        let texts: Vec<String> = s
+            .conn()
+            .prepare(
+                "SELECT proposed_text FROM proposals WHERE proposal_type = 'meta_threshold'
+                 AND status IN ('pending','trial') AND proposed_text LIKE '%''anti_pattern''%'",
+            )
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(texts.len(), 1, "one open warning for anti_pattern: {texts:?}");
+        assert!(texts[0].contains("0/8"), "updated to the latest counts: {}", texts[0]);
     }
 }

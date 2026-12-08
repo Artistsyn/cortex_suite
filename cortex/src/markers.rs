@@ -510,7 +510,7 @@ fn build_marker(mtype: &str, attrs: &HashMap<String, String>, body: &str) -> Opt
 }
 
 /// Parse "wrong: ...\ncorrect: ..." lines from CORTEX-AP body.
-fn parse_wrong_correct(body: &str) -> (String, String) {
+pub(crate) fn parse_wrong_correct(body: &str) -> (String, String) {
     let mut wrong   = String::new();
     let mut correct = String::new();
     let mut in_wrong   = false;

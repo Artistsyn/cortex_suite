@@ -19,6 +19,7 @@ mod markers;
 mod memory;
 mod mcp;
 mod meta;
+mod proposal_approval;
 mod miner;
 mod model;
 mod test_signal;
@@ -380,11 +381,13 @@ enum Command {
         name: String,
     },
 
-    /// Approve a pending proposal by id (as shown by review-proposals).
+    /// Approve a proposal by id (as shown by review-proposals) and store it.
     ///
-    /// `review-proposals` is interactive, which is no use from a script or an
-    /// agent, and it printed instructions for these two subcommands before they
-    /// existed. Now they do.
+    /// An anti_pattern, pattern or pref_note proposal is committed through the
+    /// marker gates first (`wrong:`/`correct:`/`tags:` lines, or an explicit
+    /// [CORTEX-*] marker, in its text) and prints the new id; a refused one
+    /// stays pending. A row approved before approval stored anything can be
+    /// approved again to store it.
     ProposalApprove {
         /// Proposal id.
         id: i64,
@@ -5753,15 +5756,32 @@ fn run_proposal_decision(
     db_path: &Path,
 ) -> Result<()> {
     let store = Store::open(db_path)?;
-    let pending = consolidator2::load_pending_proposals(&store)?;
-    let Some(p) = pending.iter().find(|p| p.id == id) else {
-        anyhow::bail!(
-            "no pending proposal with id {id} — run `review-proposals` for the current list"
-        );
-    };
-    let summary: String = p.proposed_text.lines().next().unwrap_or("").chars().take(100).collect();
-    consolidator2::set_proposal_status(&store, id, status)?;
-    println!("[cortex] [{id}] {} → {status}", p.proposal_type);
+    let proposal = proposal_approval::QueuedProposal::load(&store, id)
+        .ok()
+        .filter(proposal_approval::QueuedProposal::is_open)
+        .with_context(|| {
+            format!("no open proposal with id {id} — run `review-proposals` for the current list")
+        })?;
+    let summary: String = proposal.text.lines().next().unwrap_or("").chars().take(100).collect();
+    if status == "approved" {
+        // Approval stores the entry first; the status follows only if it landed.
+        let prefs = db_path.parent().map(|dir| dir.join("prefs.toml")).filter(|p| p.exists());
+        match proposal.approve(&store, prefs.as_deref())? {
+            proposal_approval::Approval::Stored { target, notes } => {
+                println!("[cortex] [{id}] {} → approved, stored as {target}", proposal.kind);
+                for note in notes {
+                    println!("         {note}");
+                }
+            }
+            proposal_approval::Approval::DecisionOnly => {
+                let apply = if proposal.kind.starts_with("meta_") { "; `cortex meta apply <id>` applies it" } else { "" };
+                println!("[cortex] [{id}] {} → approved (decision only: this type has no store entry{apply})", proposal.kind);
+            }
+        }
+    } else {
+        proposal.reject(&store, reason)?;
+        println!("[cortex] [{id}] {} → {status}", proposal.kind);
+    }
     println!("         {summary}");
     if let Some(r) = reason {
         println!("         reason: {r}");

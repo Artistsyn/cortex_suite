@@ -608,38 +608,6 @@ pub fn load_pending_proposals(store: &Store) -> Result<Vec<ProposalRow>> {
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-/// Set a proposal status (pending / approved / rejected).
-pub fn set_proposal_status(store: &Store, id: i64, status: &str) -> Result<()> {
-    let now = Utc::now().timestamp();
-    let (reviewed_col, committed_col) = match status {
-        "approved" => (Some(now), Some(now)),
-        "rejected" => (Some(now), None),
-        _          => (None, None),
-    };
-
-    match (reviewed_col, committed_col) {
-        (Some(r), Some(c)) => {
-            store.conn().execute(
-                "UPDATE proposals SET status=?1, reviewed_at=?2, committed_at=?3 WHERE id=?4",
-                rusqlite::params![status, r, c, id],
-            )?;
-        }
-        (Some(r), None) => {
-            store.conn().execute(
-                "UPDATE proposals SET status=?1, reviewed_at=?2 WHERE id=?3",
-                rusqlite::params![status, r, id],
-            )?;
-        }
-        _ => {
-            store.conn().execute(
-                "UPDATE proposals SET status=?1 WHERE id=?2",
-                rusqlite::params![status, id],
-            )?;
-        }
-    }
-    Ok(())
-}
-
 /// Format the pending proposals as a human-readable review list.
 pub fn format_pending_proposals(proposals: &[ProposalRow]) -> String {
     if proposals.is_empty() {
