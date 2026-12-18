@@ -805,6 +805,10 @@ fn tool_edit_guard(args: &Value, store: &Store, session_id: &str, repo_root: &Pa
     if let Some(t) = crate::edit_lint::EditLint::after_edit(store, session_id, repo_root, file_path, edit_added(args)) {
         texts.push(t);
     }
+    let indexed = crate::sources::InUse::after_edit(repo_root, file_path);
+    if !indexed.is_empty() {
+        texts.push(indexed);
+    }
     if texts.is_empty() {
         return Ok(String::new());
     }
@@ -948,8 +952,10 @@ fn tool_compact_output(
         .collect::<Vec<_>>()
         .join("\n");
 
+    // A command that printed nothing can still have worked in unindexed code.
+    let indexed = crate::sources::InUse::after_command(repo_root, command);
     if raw.is_empty() {
-        return Ok(String::new());
+        return Ok(crate::push::deliver(args, &indexed));
     }
 
     // Score the session's knowledge from this run, if it was a build or test.
@@ -988,9 +994,8 @@ fn tool_compact_output(
     // as volume, with nothing claimed.
     let observed = raw.chars().count();
     let _ = store.log_compression_saving(session_id, command, observed, observed);
-    let _ = repo_root;
 
-    let mut texts: Vec<String> = Vec::new();
+    let mut texts: Vec<String> = Some(indexed).into_iter().filter(|notice| !notice.is_empty()).collect();
     // What the agent CAN be told: that this failure is one the store already
     // knows. Delivered as additionalContext, once per failure per session.
     if verdict == Some(false) {

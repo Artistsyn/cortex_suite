@@ -542,8 +542,12 @@ fn is_excluded_dir(entry: &walkdir::DirEntry) -> bool {
     entry
         .file_name()
         .to_str()
-        .map(|n| EXCLUDED_DIRS.contains(&n) || n.starts_with(".cargo"))
-        .unwrap_or(false)
+        .is_some_and(is_excluded_dir_name)
+}
+
+/// True for a folder name never worth indexing, for callers with their own walk.
+pub fn is_excluded_dir_name(name: &str) -> bool {
+    EXCLUDED_DIRS.contains(&name) || name.starts_with(".cargo")
 }
 
 fn load_gitignore(root: &Path) -> Option<Gitignore> {

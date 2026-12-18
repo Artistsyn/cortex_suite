@@ -222,14 +222,22 @@ upgrades them by hand.
 workspace (about 36 ms on FlowMake's 736 folders, build output pruned) for
 projects missing from the manifest. A Rust crate inside a git repository that
 already has an indexed root is appended as a target, and the agent is told; both
-servers serve it from the next lookup. A repository nothing is indexed from yet,
-or a non-Rust project, is a question instead: the agent is told once per session
-to ask, then records the answer with the `index_sources` tool (`add` or
-`ignore`). Demo, example, bench, test and xtask crates are skipped, and a
-manifest root that has gone is reported beside any same-named crate found
-elsewhere. Additions are spliced into the file's text, so what its owner wrote
-stays byte for byte. `"auto_index": "ask"` in the manifest makes every addition
-a question, `"off"` stops it, and `"ignore": [...]` holds the declined prefixes.
+servers serve it from the next lookup. An indexed crate's folders of other code
+(Python tools, shaders, anything quartz-ctx reads) become targets beside its
+`src`, leaving out nested projects, samples, vendored and git-ignored folders;
+files loose in the crate's own folder are not covered. A repository nothing is
+indexed from yet, or a non-Rust project, is indexed the first time a session
+**works in it**: `edit_guard` sees the edited file, the shell observer sees a
+command name an existing source file. Reads through other tools are not seen.
+Until then it is only listed by `index_sources`, which also takes `add` and
+`ignore`. Linked git worktrees, crates named like an indexed one (a plain copy)
+and folders named `backup(s)` are never added by use, and a project added by use
+(`"by_use": true`) does not bring in the rest of its repository. Demo, example, bench, test and xtask crates are skipped, and a manifest
+root that has gone is reported beside any same-named crate found elsewhere.
+Additions are spliced into the file's text, so what its owner wrote stays byte
+for byte. `"auto_index": "ask"` in the manifest makes every addition a question
+the agent is told to put to the user, `"off"` stops it, and `"ignore": [...]`
+holds the declined prefixes.
 `cortex sources` prints the same report from a terminal (`sweep`, `add`,
 `ignore` act on it).
 

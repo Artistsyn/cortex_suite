@@ -301,7 +301,11 @@ fn run_at(event_arg: Option<&str>, stdin: &str, db_path: &Path, now: f64) -> Str
                     for (id, file, chars) in offers {
                         crate::mcp::tools::edit_guard_record(&store, &session, id, &file, chars);
                     }
-                    crate::edit_lint::EditLint::after_edits(&store, &session, repo_root, edits)
+                    let indexed: Vec<String> =
+                        edits.iter().map(|(file, _)| crate::sources::InUse::after_edit(repo_root, file)).collect();
+                    let mut said = crate::edit_lint::EditLint::after_edits(&store, &session, repo_root, edits);
+                    said.extend(indexed);
+                    said
                 }
                 // No PreToolUse hook saw it (Claude Code, or a hook file from
                 // before PreToolUse was installed): judge it here.

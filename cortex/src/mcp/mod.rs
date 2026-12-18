@@ -825,12 +825,11 @@ fn tools_list() -> Value {
             },
             {
                 "name": "index_sources",
-                "description": "Answer cortex's question about code on disk that .cortex/index-sources.json \
-                                does not list. The prompt hook adds a new Rust crate in an already-indexed \
-                                git repo by itself, and asks about the rest (a repo nothing is indexed \
-                                from yet, a non-Rust project): ask the USER, then pass the paths it named \
-                                as add (index them; cortex and quartz-ctx serve them from the next lookup) \
-                                or ignore (never ask again). With neither, reports what is unlisted.",
+                "description": "Code on disk that .cortex/index-sources.json does not list. A project is indexed \
+                                by itself when a session edits a file in it or names one in a shell command, \
+                                with its code in every language, so this is for the rest: add indexes paths \
+                                now (cortex and quartz-ctx serve them from the next lookup), ignore keeps \
+                                them out for good. With neither, reports what is unlisted.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {

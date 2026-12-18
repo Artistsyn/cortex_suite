@@ -229,6 +229,7 @@ dependencies = [
  "dirs",
  "flate2",
  "hex",
+ "ignore",
  "notify",
  "proc-macro2",
  "quartz-ctx",

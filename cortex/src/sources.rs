@@ -12,13 +12,23 @@
 //!   almost certainly the same project's code. It is added automatically;
 //! - anything else - a repository nothing is indexed from yet (a vendored fork),
 //!   or a non-Rust project (on FlowMake these were Android Gradle wrappers and a
-//!   vendored SDK's samples) - is a judgment call. The agent is told once per
-//!   session to ask, and `add` / `ignore` record the answer;
-//! - demos, examples, benches, tests and xtask crates are neither.
+//!   vendored SDK's samples) - is added when a session works in it (`in_use`),
+//!   and is listed by `index_sources` until then;
+//! - an indexed crate's folders of other code (Python tools, shaders) are added
+//!   beside its `src` (`code_folders`);
+//! - demos, examples, benches, tests and xtask crates are neither, and a linked
+//!   worktree, or a crate named like a listed one, is a copy and never added by
+//!   use. A project added by use does not bring in the rest of its repository.
 //!
-//! `"auto_index": "ask"` in the manifest turns the automatic part into a
-//! question too, `"off"` turns the whole thing off, and `"ignore": [...]` lists
-//! path prefixes the user declined.
+//! `"auto_index": "ask"` in the manifest makes every addition a question the
+//! agent is told to put to the user, `"off"` turns the whole thing off, and
+//! `"ignore": [...]` lists path prefixes the user declined.
+
+mod code_folders;
+mod in_use;
+
+pub use in_use::InUse;
+use code_folders::CodeFolders;
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -82,6 +92,8 @@ pub struct Sweep {
     /// A listed root that is gone, and every same-named project found elsewhere.
     pub moved: Vec<(String, Vec<String>)>,
     pub samples_skipped: usize,
+    /// `"auto_index": "ask"`: the agent puts `ask` to the user.
+    pub asks_first: bool,
 }
 
 fn rel(root: &Path, p: &Path) -> String {
@@ -177,6 +189,43 @@ struct Manifest {
     targets: Vec<(String, Option<String>)>,
     ignore: Vec<String>,
     auto_index: String,
+    /// Targets a session's work brought in: they vouch for themselves, not for their repository.
+    by_use: HashSet<String>,
+}
+
+impl Manifest {
+    fn is_ignored(&self, dir: &str) -> bool {
+        self.ignore.iter().any(|prefix| under(dir, prefix))
+    }
+
+    /// These projects, each followed by its folders of other code not yet listed.
+    fn with_code_folders(&self, root: &Path, crates: Vec<Found>, projects: &[Found]) -> Vec<Found> {
+        crates.into_iter().flat_map(|owner| {
+            let folders = if owner.marker.is_none() { CodeFolders::of(root, &owner, projects) } else { Vec::new() };
+            let wanted = folders.into_iter().filter(|folder| !covered(folder, self) && !self.is_ignored(&folder.dir));
+            std::iter::once(owner).chain(wanted).collect::<Vec<_>>()
+        }).collect()
+    }
+
+    /// Other code in crates whose `src` is already listed.
+    fn missing_code_folders(&self, root: &Path, projects: &[Found]) -> Vec<Found> {
+        let listed = projects.iter().filter(|p| p.marker.is_none() && self.targets.iter().any(|(t, _)| *t == p.source));
+        let crates: Vec<Found> = listed.cloned().collect();
+        self.with_code_folders(root, crates, projects).into_iter().filter(|found| found.marker.is_some()).collect()
+    }
+}
+
+impl Found {
+    /// A second copy of code checked out elsewhere: in a linked git worktree, or a crate with
+    /// the package name of one already listed. Serving both answers every lookup twice.
+    fn is_copy(&self, root: &Path, projects: &[Found], listed: &Manifest) -> bool {
+        let has_twin = self.marker.is_none()
+            && projects.iter().any(|p| {
+                p.marker.is_none() && p.dir != self.dir && p.name == self.name && listed.targets.iter().any(|(t, _)| under(&p.source, t))
+            });
+        let Some(repo) = &self.repo else { return has_twin };
+        has_twin || std::fs::read_to_string(root.join(repo).join(".git")).is_ok_and(|link| link.contains("/worktrees/"))
+    }
 }
 
 fn read_manifest(root: &Path) -> Option<Manifest> {
@@ -196,7 +245,9 @@ fn read_manifest(root: &Path) -> Option<Manifest> {
         .map(|a| a.iter().filter_map(Value::as_str).map(norm).collect())
         .unwrap_or_default();
     let auto_index = v.get("auto_index").and_then(Value::as_str).unwrap_or("same_repo").to_string();
-    Some(Manifest { raw, targets, ignore, auto_index })
+    let used = v.get("targets")?.as_array()?.iter().filter(|t| t.get("by_use").and_then(Value::as_bool) == Some(true));
+    let by_use = used.filter_map(|t| t.get("source")?.as_str().map(norm)).collect();
+    Some(Manifest { raw, targets, ignore, auto_index, by_use })
 }
 
 #[derive(Serialize)]
@@ -206,6 +257,8 @@ struct NewTarget<'a> {
     scope: String,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     include_private: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    by_use: bool,
 }
 
 /// The `[` and `]` of a top-level key's array, found by scanning the text so
@@ -331,7 +384,7 @@ fn scope_for(name: &str, taken: &mut HashSet<String>) -> String {
 }
 
 /// Append these projects as targets. Returns the new manifest text.
-fn with_targets(m: &Manifest, found: &[Found]) -> Result<String> {
+fn with_targets(m: &Manifest, found: &[Found], by_use: bool) -> Result<String> {
     let mut taken: HashSet<String> = m.targets.iter().filter_map(|(_, s)| s.clone()).collect();
     let items: Vec<String> = found
         .iter()
@@ -342,6 +395,7 @@ fn with_targets(m: &Manifest, found: &[Found]) -> Result<String> {
                 scope: scope_for(&f.name, &mut taken),
                 // Applications publish almost nothing; libraries keep their API view.
                 include_private: f.binary || f.marker.is_some(),
+                by_use,
             };
             serde_json::to_string_pretty(&t).expect("a target serialises")
         })
@@ -368,15 +422,16 @@ pub fn sweep(root: &Path, apply: bool) -> Result<Sweep> {
     let indexed_repos: HashSet<Option<String>> = m
         .targets
         .iter()
-        .filter(|(t, _)| root.join(t).exists())
+        .filter(|(t, _)| root.join(t).exists() && !m.by_use.contains(t))
         .map(|(t, _)| repo_of(root, &root.join(t)))
         .collect();
     let others: Vec<&str> = found.iter().filter(|f| f.marker.is_some()).map(|f| f.dir.as_str()).collect();
 
+    out.asks_first = m.auto_index == "ask";
     let mut auto = Vec::new();
     let mut groups: BTreeMap<String, Group> = BTreeMap::new();
     for f in &found {
-        if covered(f, &m) || m.ignore.iter().any(|ig| under(&f.dir, ig)) {
+        if covered(f, &m) || m.is_ignored(&f.dir) {
             continue;
         }
         if is_sample(&f.dir) {
@@ -406,6 +461,10 @@ pub fn sweep(root: &Path, apply: bool) -> Result<Sweep> {
         g.members.push(f.clone());
     }
     out.ask = groups.into_values().collect();
+    if !out.asks_first {
+        auto = m.with_code_folders(root, auto, &found);
+        auto.extend(m.missing_code_folders(root, &found));
+    }
 
     // A listed root that is gone, where a crate of the same name now sits.
     let last_named = |p: &str| p.trim_end_matches("/src").rsplit('/').next().unwrap_or("").to_string();
@@ -421,7 +480,7 @@ pub fn sweep(root: &Path, apply: bool) -> Result<Sweep> {
     }
 
     if apply && !auto.is_empty() {
-        write_manifest(root, &with_targets(&m, &auto)?)?;
+        write_manifest(root, &with_targets(&m, &auto, false)?)?;
     }
     out.added = auto;
     Ok(out)
@@ -447,8 +506,9 @@ pub fn add(root: &Path, paths: &[String]) -> Result<(Vec<Found>, Vec<String>)> {
             }
         }
     }
+    let picked = m.with_code_folders(root, picked, &found);
     if !picked.is_empty() {
-        write_manifest(root, &with_targets(&m, &picked)?)?;
+        write_manifest(root, &with_targets(&m, &picked, false)?)?;
     }
     Ok((picked, unmatched))
 }
@@ -487,7 +547,7 @@ fn notice_added(s: &Sweep) -> String {
     }
     let list: Vec<&str> = s.added.iter().map(|f| f.source.as_str()).collect();
     format!(
-        "[cortex] Now indexing {} new crate(s) found in repositories already indexed: {}. \
+        "[cortex] Now indexing {} new source(s) found in repositories already indexed: {}. \
          The next lookup serves them.",
         s.added.len(),
         list.join(", ")
@@ -497,7 +557,7 @@ fn notice_added(s: &Sweep) -> String {
 /// What stays true until someone answers, so it is deduped per session.
 fn notice_questions(s: &Sweep) -> String {
     let mut out = Vec::new();
-    if !s.ask.is_empty() {
+    if s.asks_first && !s.ask.is_empty() {
         let mut lines = vec![
             "[cortex] Code that cortex and quartz-ctx do not index yet. ASK THE USER whether to index each \
              of these, then call index_sources with add=[paths] for a yes or ignore=[paths] for a no; \
@@ -556,8 +616,11 @@ pub fn report(s: &Sweep) -> String {
     for f in &s.added {
         lines.push(format!("auto     {}  ({})", f.source, f.name));
     }
+    if !s.ask.is_empty() && !s.asks_first {
+        lines.push("unlisted projects are indexed when a session works in them, or now with add:".to_string());
+    }
     for g in &s.ask {
-        lines.push(format!("ask      {}  - {}", g.prefix, g.why));
+        lines.push(format!("{} {}  - {}", if s.asks_first { "ask     " } else { "unlisted" }, g.prefix, g.why));
         for f in &g.members {
             lines.push(format!("           {}  ({})", f.source, f.name));
         }
@@ -684,8 +747,13 @@ mod tests {
     fn the_prompt_hook_adds_and_asks_once_per_session() {
         let w = ws("hook");
         let store = crate::test_support::TempStore::new("sources_hook").unwrap();
+        let raw = std::fs::read_to_string(w.0.join(MANIFEST)).unwrap();
+        // By default idle code is not raised at all: only what was added is said.
+        let quiet = prompt_notice(&store, "s0", &w.0);
+        assert!(quiet.contains("Now indexing 1 new source") && !quiet.contains("fork"), "{quiet}");
+        std::fs::write(w.0.join(MANIFEST), raw.replacen("{\n", "{\n  \"auto_index\": \"ask\",\n", 1)).unwrap();
         let first = prompt_notice(&store, "s1", &w.0);
-        assert!(first.contains("Now indexing 1 new crate") && first.contains("engine/baker/src"), "{first}");
+        assert!(!first.contains("Now indexing") && first.contains("- engine/baker ("), "{first}");
         assert!(first.contains("ASK THE USER") && first.contains("- fork ("), "{first}");
         // Already heard: the next prompt of the session stays quiet...
         assert_eq!(prompt_notice(&store, "s1", &w.0), "");
@@ -693,8 +761,97 @@ mod tests {
         let next = prompt_notice(&store, "s2", &w.0);
         assert!(next.contains("ASK THE USER") && !next.contains("Now indexing"), "{next}");
         // Answered: silence everywhere.
-        ignore(&w.0, &["fork".into(), "engine/android".into()]).unwrap();
+        ignore(&w.0, &["fork".into(), "engine".into()]).unwrap();
         assert_eq!(prompt_notice(&store, "s3", &w.0), "");
+    }
+
+    fn write_file(root: &Path, path: &str) {
+        let file = root.join(path);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, "def f():\n    pass\n").unwrap();
+    }
+
+    fn sources_of(found: &[Found]) -> Vec<&str> {
+        found.iter().map(|f| f.source.as_str()).collect()
+    }
+
+    #[test]
+    fn a_crates_other_languages_are_indexed_beside_its_src() {
+        let w = ws("languages");
+        for path in [
+            "engine/core/tools/check.py",
+            "engine/core/data/shaders/sky.wgsl",
+            "engine/core/data/shaders/deep/sea.wgsl",
+            "engine/core/data/scene.json",      // not code
+            "engine/core/vendor/lib.js",        // vendored
+            "engine/core/examples/demo.py",     // a sample
+            "engine/core/made/out.py",          // git-ignored
+            "engine/core/scripts/run.py",       // beside a nested crate
+            "engine/core/scripts/ci/lint.py",
+        ] {
+            write_file(&w.0, path);
+        }
+        std::fs::write(w.0.join("engine/core/.gitignore"), "/made/\n").unwrap();
+        crate_at(&w.0, "engine/core/scripts/bake", "bake");
+        let s = sweep(&w.0, true).unwrap();
+        assert_eq!(
+            sources_of(&s.added),
+            [
+                "engine/baker/src",
+                "engine/core/scripts/bake/src",
+                "engine/core/data/shaders",
+                "engine/core/scripts/ci",
+                "engine/core/tools"
+            ]
+        );
+        let raw = std::fs::read_to_string(w.0.join(MANIFEST)).unwrap();
+        assert!(raw.contains("\"scope\": \"engine_core_data_shaders\""), "{raw}");
+        assert!(sweep(&w.0, true).unwrap().added.is_empty(), "idempotent");
+    }
+
+    #[test]
+    fn editing_a_file_indexes_its_project_once() {
+        let w = ws("edit");
+        sweep(&w.0, true).unwrap();
+        write_file(&w.0, "fork/a/tools/check.py");
+        let file = w.0.join("fork/a/Cargo.toml");
+        let said = InUse::after_edit(&w.0, &file.to_string_lossy());
+        assert!(said.contains("fork/a/src") && said.contains("fork/a/tools") && !said.contains("fork/b"), "{said}");
+        assert_eq!(InUse::after_edit(&w.0, &file.to_string_lossy()), "", "said once");
+        // Working in one crate of a fork does not index the rest of it.
+        let s = sweep(&w.0, true).unwrap();
+        assert!(s.added.is_empty() && s.ask.iter().any(|g| g.members.iter().any(|f| f.dir == "fork/b")), "{}", report(&s));
+        let raw = std::fs::read_to_string(w.0.join(MANIFEST)).unwrap();
+        assert!(raw.contains("\"source\": \"fork/a/src\"") && raw.contains("\"source\": \"fork/a/tools\""), "{raw}");
+    }
+
+    #[test]
+    fn a_command_naming_a_source_file_is_use_and_naming_a_folder_is_not() {
+        let w = ws("command");
+        assert_eq!(InUse::after_command(&w.0, "ls -la fork/a && rm -rf fork/b/old"), "");
+        assert_eq!(InUse::after_command(&w.0, "cat fork/a/src/gone.rs"), "", "no such file");
+        let said = InUse::after_command(&w.0, "cd fork/b && sed -n '1,5p' src/lib.rs");
+        assert!(said.contains("fork/b/src"), "{said}");
+        let other = InUse::after_command(&w.0, &format!("head {}/fork/a/src/lib.rs", w.0.display()));
+        assert!(other.contains("fork/a/src"), "{other}");
+    }
+
+    #[test]
+    fn copies_backups_samples_and_declined_code_are_never_indexed_by_use() {
+        let w = ws("copies");
+        crate_at(&w.0, "copy/core", "engine-core");
+        std::fs::write(w.0.join("copy/.git"), "gitdir: /x/engine/.git/worktrees/copy\n").unwrap();
+        crate_at(&w.0, "backups/core", "other-core");
+        crate_at(&w.0, "core_before", "engine-core"); // a plain copy of a listed crate
+        crate_at(&w.0, "copy/extra", "extra"); // only in the worktree
+        ignore(&w.0, &["fork".into()]).unwrap();
+        for file in ["copy/extra/src/lib.rs", "core_before/src/lib.rs", "copy/core/src/lib.rs", "backups/core/src/lib.rs", "engine/demo/src/lib.rs", "fork/a/src/lib.rs"] {
+            assert_eq!(InUse::after_edit(&w.0, file), "", "{file}");
+        }
+        let w = ws("ask_first");
+        let raw = std::fs::read_to_string(w.0.join(MANIFEST)).unwrap();
+        std::fs::write(w.0.join(MANIFEST), raw.replacen("{\n", "{\n  \"auto_index\": \"ask\",\n", 1)).unwrap();
+        assert_eq!(InUse::after_edit(&w.0, "fork/a/src/lib.rs"), "");
     }
 
     #[test]
